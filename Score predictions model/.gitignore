@@ -1,0 +1,10 @@
+# Generated when the notebooks run
+football_data.csv
+football_data*.csv
+whoscored_data.csv
+models/
+
+# Python / editor clutter
+__pycache__/
+.venv/
+.ipynb_checkpoints/
