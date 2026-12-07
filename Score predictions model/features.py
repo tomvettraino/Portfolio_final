@@ -446,7 +446,7 @@ def add_fixtures_to_results(df, fixtures, season):
 # That file is in .gitignore, so git never uploads your key to GitHub.
 # (Alternatively set an environment variable FOOTBALL_DATA_API_KEY.)
 API_KEY_FILE = "football_data_api_key.txt"
-API_MATCHES_URL = "https://api.football-data.org/v4/competitions/{code}/matches"
+API_BASE = "https://api.football-data.org/v4"
 
 # API competition code -> the division code used in our results data
 API_COMPETITIONS = {"PL": "E0", "ELC": "E1"}
@@ -548,50 +548,56 @@ def load_fixtures_from_api(our_names, teams=("Norwich", "Ipswich"), days_ahead=5
     today = pd.Timestamp.today().normalize() if today is None else pd.Timestamp(today)
     last_day = today + pd.Timedelta(days=days_ahead)
 
+    # One request for both leagues: /v4/matches with a list of competitions
+    # (the codes in API_COMPETITIONS, e.g. "PL,ELC") and a date range.
+    print(f"  asking football-data.org for {','.join(API_COMPETITIONS)} fixtures...", flush=True)
+    response = None                           # so we know if a reply arrived
+    try:
+        response = requests.get(
+            API_BASE + "/matches",
+            headers={"X-Auth-Token": key},              # this is how the API checks your key
+            params={"competitions": ",".join(API_COMPETITIONS),
+                    "dateFrom": f"{today:%Y-%m-%d}", "dateTo": f"{last_day:%Y-%m-%d}"},
+            timeout=20,
+        )
+        response.raise_for_status()                     # turns an error reply (e.g. bad key) into an exception
+        matches = response.json()["matches"]
+    except Exception as e:
+        print(f"API request failed: {e}")
+        # The API explains what went wrong in its reply, so print that too.
+        if response is not None:
+            print(f"  API says: {response.text[:300]}")
+        print("  To see what your key can access, run: from features import api_diagnostics; api_diagnostics()")
+        matches = []
+
     rows = []
-    for code, div in API_COMPETITIONS.items():
-        print(f"  asking football-data.org for {code} fixtures...", flush=True)
-        response = None                       # so we know if a reply arrived
-        try:
-            response = requests.get(
-                API_MATCHES_URL.format(code=code),
-                headers={"X-Auth-Token": key},          # this is how the API checks your key
-                params={"dateFrom": f"{today:%Y-%m-%d}", "dateTo": f"{last_day:%Y-%m-%d}"},
-                timeout=20,
-            )
-            response.raise_for_status()                 # turns an error reply (e.g. bad key) into an exception
-        except Exception as e:
-            print(f"API request for {code} failed: {e}")
-            # The API explains what went wrong in its reply, e.g. a bad key
-            # or a competition not on your plan, so print that too.
-            if response is not None:
-                print(f"  API says: {response.text[:300]}")
+    for match in matches:
+        div = API_COMPETITIONS.get(match["competition"]["code"])
+        if div is None:                             # a league we don't model
+            continue
+        # Only games not played yet (SCHEDULED = no kick-off time yet, TIMED = time confirmed)
+        if match["status"] not in ("SCHEDULED", "TIMED"):
             continue
 
-        for match in response.json()["matches"]:
-            # Only games not played yet (SCHEDULED = no kick-off time yet, TIMED = time confirmed)
-            if match["status"] not in ("SCHEDULED", "TIMED"):
-                continue
+        home = to_our_team_name(match["homeTeam"]["name"], our_names)
+        away = to_our_team_name(match["awayTeam"]["name"], our_names)
+        if home is None or away is None:
+            # Only worth a warning if it's one of our teams' games
+            names = f"{match['homeTeam']['name']} v {match['awayTeam']['name']}"
+            if any(t.lower() in names.lower() for t in teams):
+                print(f"WARNING: couldn't match team names for {names}. "
+                      "Add the missing one to api_name_overrides in features.py.")
+            continue
 
-            home = to_our_team_name(match["homeTeam"]["name"], our_names)
-            away = to_our_team_name(match["awayTeam"]["name"], our_names)
-            if home is None or away is None:
-                # Only worth a warning if it's one of our teams' games
-                names = f"{match['homeTeam']['name']} v {match['awayTeam']['name']}"
-                if any(t.lower() in names.lower() for t in teams):
-                    print(f"WARNING: couldn't match team names for {names}. "
-                          "Add the missing one to api_name_overrides in features.py.")
-                continue
-
-            # The API gives kick-off in UTC; convert to UK time for Date and Time
-            kickoff = pd.Timestamp(match["utcDate"]).tz_convert("Europe/London")
-            rows.append({
-                "Div": div,
-                "Date": kickoff.tz_localize(None).normalize(),
-                "Time": f"{kickoff:%H:%M}",
-                "HomeTeam": home,
-                "AwayTeam": away,
-            })
+        # The API gives kick-off in UTC; convert to UK time for Date and Time
+        kickoff = pd.Timestamp(match["utcDate"]).tz_convert("Europe/London")
+        rows.append({
+            "Div": div,
+            "Date": kickoff.tz_localize(None).normalize(),
+            "Time": f"{kickoff:%H:%M}",
+            "HomeTeam": home,
+            "AwayTeam": away,
+        })
 
     fixtures = pd.DataFrame(rows, columns=empty.columns)
     fixtures = fixtures[fixtures["HomeTeam"].isin(teams) | fixtures["AwayTeam"].isin(teams)]
@@ -603,3 +609,45 @@ def load_fixtures_from_api(our_names, teams=("Norwich", "Ipswich"), days_ahead=5
         print("API: upcoming fixtures found:")
         print(fixtures.to_string(index=False))
     return fixtures
+
+
+def api_diagnostics():
+    """
+    Ask football-data.org a few simple questions with your key and print the
+    answers, to see what the key is allowed to access. Makes 5 requests
+    (the free plan allows 10 a minute). Paste the output to Claude.
+    """
+    key = get_api_key()
+    if key is None:
+        print(f"No key found in {API_KEY_FILE} or FOOTBALL_DATA_API_KEY.")
+        return
+    print(f"Key: {key[:4]}... ({len(key)} characters)")
+    today = pd.Timestamp.today().normalize()
+    checks = [
+        ("all competitions", "/competitions", {}),
+        ("Premier League info", "/competitions/PL", {}),
+        ("Championship info", "/competitions/ELC", {}),
+        ("today's matches, any league", "/matches", {}),
+        ("PL+ELC next 5 days", "/matches", {"competitions": "PL,ELC",
+                                             "dateFrom": f"{today:%Y-%m-%d}",
+                                             "dateTo": f"{today + pd.Timedelta(days=5):%Y-%m-%d}"}),
+    ]
+    for label, path, params in checks:
+        try:
+            r = requests.get(API_BASE + path, headers={"X-Auth-Token": key}, params=params, timeout=20)
+        except Exception as e:
+            print(f"{label}: request failed ({e})")
+            continue
+        # The API says in this header who it thinks you are ("anonymous" = key not recognised)
+        who = r.headers.get("X-Authenticated-Client", "?")
+        print(f"\n{label}: status {r.status_code}, you are: {who}")
+        if r.status_code != 200:
+            print("  ", r.text[:300])
+            continue
+        data = r.json()
+        if path == "/competitions":
+            print("   competitions:", ", ".join(f"{c['code']} ({c.get('plan')})" for c in data["competitions"]))
+        elif "matches" in data:
+            print(f"   {len(data['matches'])} matches")
+        else:
+            print("   ok:", data.get("name"))
