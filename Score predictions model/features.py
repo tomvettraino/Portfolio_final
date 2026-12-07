@@ -10,8 +10,13 @@ Change a feature here once and both development.ipynb and
 live_predictions.ipynb pick it up. After changing this file, restart the
 notebook kernel (or re-run the autoreload cell) so the change is loaded.
 """
+import difflib
+import os
+import re
+
 import numpy as np
 import pandas as pd
+import requests
 
 
 name_map = {
@@ -277,7 +282,11 @@ def load_upcoming_fixtures(teams=("Norwich", "Ipswich"), days_ahead=5,
 
     # encoding="utf-8-sig" removes an invisible character the site sometimes
     # puts at the very start of the file (otherwise "Div" can be read as "﻿Div")
-    fixtures = pd.read_csv(FIXTURES_URL, encoding="utf-8-sig")
+    try:
+        fixtures = pd.read_csv(FIXTURES_URL, encoding="utf-8-sig")
+    except Exception as e:
+        print(f"Couldn't download fixtures.csv ({e}). Carrying on without it.")
+        return pd.DataFrame(columns=["Div", "Date", "Time", "HomeTeam", "AwayTeam"])
     fixtures["Date"] = pd.to_datetime(fixtures["Date"], dayfirst=True)   # dates are DD/MM/YYYY
 
     # Use the same team names as the results data (e.g. "Nott'm Forest" -> "Nottingham Forest")
@@ -334,3 +343,167 @@ def add_fixtures_to_results(df, fixtures, season):
     # Columns like FTHG/FTAG don't exist in new_rows, so pandas fills them with NaN (= no score yet)
     combined = pd.concat([played, new_rows], ignore_index=True)
     return combined.sort_values("Date").reset_index(drop=True)
+
+
+# ── Upcoming fixtures from the football-data.org API ──────────────────────
+# fixtures.csv only covers the next few days and isn't updated every day,
+# so games (especially midweek ones) can be missing. football-data.org is a
+# free API (a different site from football-data.co.uk!) that has the whole
+# season's schedule, kept up to date when games are moved for TV.
+#
+# Free plan: Premier League + Championship (NOT League One), 10 requests a
+# minute. We make 2 requests (one per league) each time the notebook runs.
+#
+# It needs a free API key (a password for the API):
+#   1. Register at https://www.football-data.org/client/register
+#   2. The key arrives by email.
+#   3. Create a text file called football_data_api_key.txt in the
+#      "Score predictions model" folder and paste the key in it (just the key).
+# That file is in .gitignore, so git never uploads your key to GitHub.
+# (Alternatively set an environment variable FOOTBALL_DATA_API_KEY.)
+API_KEY_FILE = "football_data_api_key.txt"
+API_MATCHES_URL = "https://api.football-data.org/v4/competitions/{code}/matches"
+
+# API competition code -> the division code used in our results data
+API_COMPETITIONS = {"PL": "E0", "ELC": "E1"}
+
+# Club names the automatic matching below can't work out on its own:
+# simplified API name -> our name. Add to this if you see a warning.
+api_name_overrides = {
+    "wolverhampton": "Wolves",
+    "brighton": "Brighton",
+    "tottenham": "Tottenham",
+    "bournemouth": "Bournemouth",
+    "preston north end": "Preston",
+    "plymouth argyle": "Plymouth",
+    "milton keynes dons": "Milton Keynes Dons",
+}
+
+
+def get_api_key():
+    """Read the API key from the environment variable, or else from the key file."""
+    key = os.environ.get("FOOTBALL_DATA_API_KEY")
+    if key:
+        return key.strip()
+    if os.path.exists(API_KEY_FILE):
+        with open(API_KEY_FILE) as f:
+            return f.read().strip()
+    return None
+
+
+def basic_name(name):
+    """Lower-case, "&" -> "and", and drop "FC"/"AFC": "Manchester City FC" -> "manchester city"."""
+    name = name.lower().replace("&", "and")
+    name = re.sub(r"\b(a?fc)\b", "", name)
+    return re.sub(r"\s+", " ", name).strip()
+
+
+def simplify_name(name):
+    """
+    basic_name, then drop an ending like City/Town/United, so the API's
+    "Norwich City FC" and our "Norwich" both become "norwich".
+    """
+    name = basic_name(name)
+    for ending in [" and hove albion", " city", " town", " united", " rovers",
+                   " athletic", " wanderers", " hotspur", " county", " albion", " argyle"]:
+        if name.endswith(ending):
+            return name[: -len(ending)]
+    return name
+
+
+def to_our_team_name(api_name, our_names):
+    """
+    Translate an API club name to the name used in our results data.
+    our_names = every team name in the results data.
+    Returns None if there's no safe match (then we print a warning).
+    """
+    # 1. Exact match, ignoring capitals and "FC" ("Manchester City FC" -> "Manchester City")
+    exact = {basic_name(n): n for n in our_names}
+    if basic_name(api_name) in exact:
+        return exact[basic_name(api_name)]
+
+    key = simplify_name(api_name)
+
+    # 2. Names we've told it about by hand
+    if key in api_name_overrides:
+        return api_name_overrides[key]
+
+    # 3. Match on the simplified name ("norwich"), but only when exactly one of
+    #    our teams simplifies to it. Otherwise "Manchester City" and
+    #    "Manchester United" would both be "manchester" and could get mixed up.
+    simple = {}
+    for n in our_names:
+        simple.setdefault(simplify_name(n), []).append(n)
+    if key in simple and len(simple[key]) == 1:
+        return simple[key][0]
+
+    # 4. Closest spelling, only if it's very similar (cutoff 0.85)
+    unique = [k for k, v in simple.items() if len(v) == 1]
+    close = difflib.get_close_matches(key, unique, n=1, cutoff=0.85)
+    return simple[close[0]][0] if close else None
+
+
+def load_fixtures_from_api(our_names, teams=("Norwich", "Ipswich"), days_ahead=5, today=None):
+    """
+    Same output as load_upcoming_fixtures (Div, Date, Time, HomeTeam, AwayTeam),
+    but from the football-data.org API. Returns an empty table if there's no
+    API key or the request fails, so the notebook still runs on fixtures.csv.
+    """
+    empty = pd.DataFrame(columns=["Div", "Date", "Time", "HomeTeam", "AwayTeam"])
+    key = get_api_key()
+    if key is None:
+        print(f"No football-data.org API key found ({API_KEY_FILE}), skipping the API.")
+        return empty
+
+    today = pd.Timestamp.today().normalize() if today is None else pd.Timestamp(today)
+    last_day = today + pd.Timedelta(days=days_ahead)
+
+    rows = []
+    for code, div in API_COMPETITIONS.items():
+        try:
+            response = requests.get(
+                API_MATCHES_URL.format(code=code),
+                headers={"X-Auth-Token": key},          # this is how the API checks your key
+                params={"dateFrom": f"{today:%Y-%m-%d}", "dateTo": f"{last_day:%Y-%m-%d}"},
+                timeout=20,
+            )
+            response.raise_for_status()                 # turns an error reply (e.g. bad key) into an exception
+        except Exception as e:
+            print(f"API request for {code} failed: {e}")
+            continue
+
+        for match in response.json()["matches"]:
+            # Only games not played yet (SCHEDULED = no kick-off time yet, TIMED = time confirmed)
+            if match["status"] not in ("SCHEDULED", "TIMED"):
+                continue
+
+            home = to_our_team_name(match["homeTeam"]["name"], our_names)
+            away = to_our_team_name(match["awayTeam"]["name"], our_names)
+            if home is None or away is None:
+                # Only worth a warning if it's one of our teams' games
+                names = f"{match['homeTeam']['name']} v {match['awayTeam']['name']}"
+                if any(t.lower() in names.lower() for t in teams):
+                    print(f"WARNING: couldn't match team names for {names}. "
+                          "Add the missing one to api_name_overrides in features.py.")
+                continue
+
+            # The API gives kick-off in UTC; convert to UK time for Date and Time
+            kickoff = pd.Timestamp(match["utcDate"]).tz_convert("Europe/London")
+            rows.append({
+                "Div": div,
+                "Date": kickoff.tz_localize(None).normalize(),
+                "Time": f"{kickoff:%H:%M}",
+                "HomeTeam": home,
+                "AwayTeam": away,
+            })
+
+    fixtures = pd.DataFrame(rows, columns=empty.columns)
+    fixtures = fixtures[fixtures["HomeTeam"].isin(teams) | fixtures["AwayTeam"].isin(teams)]
+    fixtures = fixtures.sort_values("Date").reset_index(drop=True)
+
+    if fixtures.empty:
+        print(f"API: no {' or '.join(teams)} games between {today:%a %d %b} and {last_day:%a %d %b}.")
+    else:
+        print("API: upcoming fixtures found:")
+        print(fixtures.to_string(index=False))
+    return fixtures

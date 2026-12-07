@@ -8,3 +8,6 @@ models/
 __pycache__/
 .venv/
 .ipynb_checkpoints/
+
+# Your football-data.org API key: secret, never commit it
+football_data_api_key.txt
