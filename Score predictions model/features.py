@@ -250,3 +250,87 @@ def build_features(df):
     df_model["h2h_has_history"] = has_h2h_history
 
     return df_model
+
+
+# ── Upcoming fixtures (for live predictions) ──────────────────────────────
+# football-data.co.uk publishes the next few days of fixtures for all its
+# leagues in ONE file, in the same column format as the results files
+# (Div, Date, Time, HomeTeam, AwayTeam, odds...). The goal columns (FTHG,
+# FTAG) are missing because the games haven't been played yet.
+# The site usually refreshes this file a couple of times a week, so a game
+# can be missing if it was added late: then use the manual list in the notebook.
+FIXTURES_URL = "https://www.football-data.co.uk/fixtures.csv"
+
+
+def load_upcoming_fixtures(teams=("Norwich", "Ipswich"), days_ahead=5,
+                           divisions=("E0", "E1", "E2"), today=None):
+    """
+    Download fixtures.csv and keep only games that:
+      - are in the leagues we model (E0 = Premier League, E1 = Championship, E2 = League One)
+      - involve one of `teams` (home OR away)
+      - kick off between today and `days_ahead` days from now.
+    There is no "one game a week" assumption: midweek games are picked up too.
+    Returns a DataFrame with Div, Date, Time, HomeTeam, AwayTeam (empty if none).
+    """
+    today = pd.Timestamp.today().normalize() if today is None else pd.Timestamp(today)
+    last_day = today + pd.Timedelta(days=days_ahead)
+
+    # encoding="utf-8-sig" removes an invisible character the site sometimes
+    # puts at the very start of the file (otherwise "Div" can be read as "﻿Div")
+    fixtures = pd.read_csv(FIXTURES_URL, encoding="utf-8-sig")
+    fixtures["Date"] = pd.to_datetime(fixtures["Date"], dayfirst=True)   # dates are DD/MM/YYYY
+
+    # Use the same team names as the results data (e.g. "Nott'm Forest" -> "Nottingham Forest")
+    fixtures["HomeTeam"] = fixtures["HomeTeam"].replace(name_map)
+    fixtures["AwayTeam"] = fixtures["AwayTeam"].replace(name_map)
+
+    upcoming = fixtures[
+        fixtures["Div"].isin(divisions)
+        & (fixtures["HomeTeam"].isin(teams) | fixtures["AwayTeam"].isin(teams))
+        & (fixtures["Date"] >= today)
+        & (fixtures["Date"] <= last_day)
+    ]
+    upcoming = upcoming[["Div", "Date", "Time", "HomeTeam", "AwayTeam"]].sort_values("Date")
+
+    if upcoming.empty:
+        print(f"No {' or '.join(teams)} games in fixtures.csv between "
+              f"{today:%a %d %b} and {last_day:%a %d %b}. "
+              "(The file covers only the next few days; add a game by hand if it's missing.)")
+    else:
+        print("Upcoming fixtures found:")
+        print(upcoming.to_string(index=False))
+
+    return upcoming.reset_index(drop=True)
+
+
+def add_fixtures_to_results(df, fixtures, season):
+    """
+    Add upcoming fixtures to the results table as rows with NO score yet.
+
+    Why: build_features works out each row's features from the matches BEFORE
+    that row (that's what .shift(1) does). So if we add tomorrow's game as a
+    row, build_features gives it form, league points and head-to-head that
+    include every match already played, including the most recent one.
+    That is exactly the feature row the model needs for the prediction.
+
+    `season` must match the season label used in `seasons`, e.g. "2026/27",
+    so league points keep adding up within the current season.
+    """
+    new_rows = fixtures[["Div", "Date", "Time", "HomeTeam", "AwayTeam"]].copy()
+
+    # If a game has already been played and is in the results (e.g. it was
+    # today), don't add it again as an upcoming fixture.
+    already_played = new_rows.merge(df[["Date", "HomeTeam", "AwayTeam"]], how="inner")
+    if not already_played.empty:
+        print("Already played, skipping:", list(zip(already_played["HomeTeam"], already_played["AwayTeam"])))
+        new_rows = new_rows.merge(df[["Date", "HomeTeam", "AwayTeam"]], how="left", indicator=True)
+        new_rows = new_rows[new_rows["_merge"] == "left_only"].drop(columns="_merge")
+    new_rows["season"] = season
+    new_rows["is_fixture"] = True          # marks rows that haven't been played
+
+    played = df.copy()
+    played["is_fixture"] = False
+
+    # Columns like FTHG/FTAG don't exist in new_rows, so pandas fills them with NaN (= no score yet)
+    combined = pd.concat([played, new_rows], ignore_index=True)
+    return combined.sort_values("Date").reset_index(drop=True)

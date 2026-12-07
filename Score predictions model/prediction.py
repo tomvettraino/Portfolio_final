@@ -213,45 +213,49 @@ def score_predictions(test_df, df_model, model_home, model_away, feature_cols):
     return results_df
 
 
-def predict_match(home_team, away_team, season, div, df_model, model_home, model_away, feature_cols, max_goals=6):
+def predict_match(home_team, away_team, df_model, model_home, model_away, feature_cols, max_goals=6):
     """
-    Predict scoreline probabilities for a given match.
-    Uses the most recent rolling stats for each team.
+    Predict scoreline probabilities for ONE upcoming fixture.
+
+    The fixture must already be in df_model as an unplayed row (no score yet).
+    The live notebook does this with add_fixtures_to_results() before
+    build_features(), so build_features calculates this game's features the
+    same way it did for every training match:
+      - home team's HOME form and away team's AWAY form (not the opponent's),
+      - league points / goal difference up to and including the last game,
+      - head-to-head from THIS pairing's previous meetings,
+      - includes the most recent match (shift(1) only skips this unplayed game).
+
+    (The old version took each team's last row, whether they were home or
+    away in it. If a team's last game was away, it read the "home_..." columns,
+    which belong to the OTHER team in that game. It also took h2h from that
+    unrelated last game and missed the most recent result because of shift(1).)
     """
 
-    # ── Get most recent stats for home team ──────────────────────────────
-    home_stats = df_model[
-        (df_model["HomeTeam"] == home_team) |
-        (df_model["AwayTeam"] == home_team)
-    ].sort_values("Date").iloc[-1]
+    # ── Find this fixture's row (unplayed = no full-time home goals yet) ──
+    fixture_rows = df_model[
+        (df_model["HomeTeam"] == home_team) &
+        (df_model["AwayTeam"] == away_team) &
+        (df_model["FTHG"].isna())
+    ]
+    if fixture_rows.empty:
+        raise ValueError(
+            f"{home_team} v {away_team} isn't in df_model as an upcoming fixture. "
+            "Add it with add_fixtures_to_results() before build_features()."
+        )
+    fixture = fixture_rows.sort_values("Date").iloc[0]   # the next meeting if there are several
 
-    away_stats = df_model[
-        (df_model["HomeTeam"] == away_team) |
-        (df_model["AwayTeam"] == away_team)
-    ].sort_values("Date").iloc[-1]
+    # ── Build the feature row ─────────────────────────────────────────────
+    # Take exactly the columns the saved model was trained on, in the same order.
+    row = fixture[feature_cols].astype(float)
 
-    # ── Build feature row ─────────────────────────────────────────────────
-    row = {
-        "home_goals_scored_avg":   home_stats["home_goals_scored_avg"],
-        "home_goals_conceded_avg": home_stats["home_goals_conceded_avg"],
-        "home_shots_avg":          home_stats["home_shots_avg"],
-        "away_goals_scored_avg":   away_stats["away_goals_scored_avg"],
-        "away_goals_conceded_avg": away_stats["away_goals_conceded_avg"],
-        "away_shots_avg":          away_stats["away_shots_avg"],
-        "home_league_points":      home_stats["home_league_points"],
-        "home_league_gd":          home_stats["home_league_gd"],
-        "away_league_points":      away_stats["away_league_points"],
-        "away_league_gd":          away_stats["away_league_gd"],
-        "h2h_mean_scored":         home_stats["h2h_mean_scored"],
-        "h2h_mean_conceded":       home_stats["h2h_mean_conceded"],
-        "h2h_has_history":         home_stats["h2h_has_history"],
-        "home_goals_scored_overperformance":   home_stats["home_goals_scored_overperformance"],
-        "away_goals_scored_overperformance":   away_stats["away_goals_scored_overperformance"],
-        "home_goals_conceded_overperformance": home_stats["home_goals_conceded_overperformance"],
-        "away_goals_conceded_overperformance": away_stats["away_goals_conceded_overperformance"],
-        #"home_teams_home_advantage_scored": home_stats["home_teams_home_advantage_scored"],
-        #"away_teams_home_advantage_scored": away_stats["away_teams_home_advantage_scored"]
-    }
+    # A team with no earlier home (or away) game in the data, e.g. a newly
+    # promoted side, would have empty (NaN) form features and the model can't use them.
+    missing = row[row.isna()].index.tolist()
+    if missing:
+        print(f"\nWARNING {home_team} v {away_team}: no data for {missing}. "
+              "Filling with 0, so treat this prediction with care.")
+        row = row.fillna(0)
 
     X = pd.DataFrame([row])
 
