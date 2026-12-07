@@ -465,17 +465,27 @@ api_name_overrides = {
 
 
 def get_api_key():
-    """Read the API key from the environment variable, or else from the key file."""
-    key = os.environ.get("FOOTBALL_DATA_API_KEY")
+    """
+    Read the API key from the environment variable, or else from the key file.
+    Returns None (and says why) if there's no key or it's empty.
+    """
+    key = os.environ.get("FOOTBALL_DATA_API_KEY", "").strip()
     if key:
-        return key.strip()
-    if os.path.exists(API_KEY_FILE):
-        # encoding="utf-8-sig": Windows Notepad sometimes saves an invisible
-        # character at the start of the file (a "BOM"); this removes it.
-        # .strip() removes spaces and the newline at the end.
-        with open(API_KEY_FILE, encoding="utf-8-sig") as f:
-            return f.read().strip().strip('"').strip("'")
-    return None
+        return key
+
+    full_path = os.path.abspath(API_KEY_FILE)   # the exact place Python looks
+    if not os.path.exists(full_path):
+        print(f"No API key found at {full_path}")
+        return None
+    # encoding="utf-8-sig": Windows Notepad sometimes saves an invisible
+    # character at the start of the file (a "BOM"); this removes it.
+    # .strip() removes spaces and the newline at the end, and any quotes.
+    with open(full_path, encoding="utf-8-sig") as f:
+        key = f.read().strip().strip('"').strip("'").strip()
+    if not key:
+        print(f"The API key file is empty: {full_path} (is it saved?)")
+        return None
+    return key
 
 
 def basic_name(name):
@@ -539,7 +549,7 @@ def load_fixtures_from_api(our_names, teams=("Norwich", "Ipswich"), days_ahead=5
     empty = pd.DataFrame(columns=["Div", "Date", "Time", "HomeTeam", "AwayTeam"])
     key = get_api_key()
     if key is None:
-        print(f"No football-data.org API key found ({API_KEY_FILE}), skipping the API.")
+        print("Skipping the football-data.org API (no key).")
         return empty
     # Show only the start and length of the key, never the whole thing,
     # so you can check it was read correctly (keys are 32 characters).
@@ -619,8 +629,7 @@ def api_diagnostics():
     """
     key = get_api_key()
     if key is None:
-        print(f"No key found in {API_KEY_FILE} or FOOTBALL_DATA_API_KEY.")
-        return
+        return                                   # get_api_key already said why
     print(f"Key: {key[:4]}... ({len(key)} characters)")
     today = pd.Timestamp.today().normalize()
     checks = [
