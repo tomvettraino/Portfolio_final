@@ -470,8 +470,11 @@ def get_api_key():
     if key:
         return key.strip()
     if os.path.exists(API_KEY_FILE):
-        with open(API_KEY_FILE) as f:
-            return f.read().strip()
+        # encoding="utf-8-sig": Windows Notepad sometimes saves an invisible
+        # character at the start of the file (a "BOM"); this removes it.
+        # .strip() removes spaces and the newline at the end.
+        with open(API_KEY_FILE, encoding="utf-8-sig") as f:
+            return f.read().strip().strip('"').strip("'")
     return None
 
 
@@ -538,6 +541,9 @@ def load_fixtures_from_api(our_names, teams=("Norwich", "Ipswich"), days_ahead=5
     if key is None:
         print(f"No football-data.org API key found ({API_KEY_FILE}), skipping the API.")
         return empty
+    # Show only the start and length of the key, never the whole thing,
+    # so you can check it was read correctly (keys are 32 characters).
+    print(f"Using API key {key[:4]}... ({len(key)} characters)")
 
     today = pd.Timestamp.today().normalize() if today is None else pd.Timestamp(today)
     last_day = today + pd.Timedelta(days=days_ahead)
@@ -545,6 +551,7 @@ def load_fixtures_from_api(our_names, teams=("Norwich", "Ipswich"), days_ahead=5
     rows = []
     for code, div in API_COMPETITIONS.items():
         print(f"  asking football-data.org for {code} fixtures...", flush=True)
+        response = None                       # so we know if a reply arrived
         try:
             response = requests.get(
                 API_MATCHES_URL.format(code=code),
@@ -555,6 +562,10 @@ def load_fixtures_from_api(our_names, teams=("Norwich", "Ipswich"), days_ahead=5
             response.raise_for_status()                 # turns an error reply (e.g. bad key) into an exception
         except Exception as e:
             print(f"API request for {code} failed: {e}")
+            # The API explains what went wrong in its reply, e.g. a bad key
+            # or a competition not on your plan, so print that too.
+            if response is not None:
+                print(f"  API says: {response.text[:300]}")
             continue
 
         for match in response.json()["matches"]:
