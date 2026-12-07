@@ -11,6 +11,8 @@ live_predictions.ipynb pick it up. After changing this file, restart the
 notebook kernel (or re-run the autoreload cell) so the change is loaded.
 """
 import difflib
+import io
+import time
 import os
 import re
 
@@ -37,6 +39,25 @@ keep_cols = [
 
 
 # ── Data loading ──────────────────────────────────────────────────────────
+# ── Downloading with a time limit ─────────────────────────────────────────
+# pd.read_csv(url) has no time limit: if the website stops answering halfway,
+# Python waits forever (and on Windows even Interrupt can take minutes).
+# So we download with requests, which gives up after `timeout` seconds,
+# try again a couple of times, and only then hand the file to pandas.
+def download_csv(url, timeout=30, tries=3, **read_csv_args):
+    for attempt in range(1, tries + 1):
+        print(f"  downloading {url} (try {attempt})...", flush=True)   # flush = show it straight away
+        try:
+            response = requests.get(url, timeout=timeout)
+            response.raise_for_status()
+            return pd.read_csv(io.BytesIO(response.content), **read_csv_args)
+        except Exception as e:
+            print(f"  failed: {e}", flush=True)
+            if attempt == tries:
+                raise                      # give up: the caller prints "Skipping ..."
+            time.sleep(2)                  # short pause before trying again
+
+
 # Finished seasons never change, so we save a copy of each downloaded file in
 # this folder and read it from disk next time instead of downloading again.
 # (The folder is in .gitignore. Delete it to force fresh downloads.)
@@ -58,14 +79,14 @@ def load_season(season_str, season_year, use_cache=False):
                 df = pd.read_csv(cache_file)
                 where = "from cache"
             else:
-                df = pd.read_csv(url).copy()
+                df = download_csv(url)
                 where = "downloaded"
                 if use_cache:                               # save it for next time
                     os.makedirs(CACHE_DIR, exist_ok=True)
                     df.to_csv(cache_file, index=False)
             df["season"] = season_year
             dfs.append(df)
-            print(f"Loaded {div} {season_year}: {len(df)} rows ({where})")
+            print(f"Loaded {div} {season_year}: {len(df)} rows ({where})", flush=True)
 
         except Exception as e:
             print(f"Skipping {div} {season_year}: {e}")
@@ -142,6 +163,12 @@ def get_points_and_gd(row, team):
 
 
 def build_features(df):
+    start = time.time()
+    def progress(step):
+        # Prints e.g. "[build_features 3.2s] league points..." so a stall shows where
+        print(f"[build_features {time.time() - start:.1f}s] {step}", flush=True)
+
+    progress(f"start, {len(df)} matches")
     # Sort all matches by date first
     df_sorted = df.sort_values("Date").reset_index(drop=True)
 
@@ -168,6 +195,7 @@ def build_features(df):
         df_sorted, "AwayTeam", "FTAG", "FTHG", "AS", "away_long", n=8
     )[["Date", "AwayTeam", "away_long_goals_scored_avg", "away_long_goals_conceded_avg", "away_long_shots_avg"]]
 
+    progress("rolling form done, joining")
     # ── Join rolling stats onto main dataframe ────────────────────────────
     df_model = df_sorted.merge(home_rolling, on=["Date", "HomeTeam"], how="left")
     df_model = df_model.merge(away_rolling, on=["Date", "AwayTeam"], how="left")
@@ -185,6 +213,7 @@ def build_features(df):
     df_model["home_goals_conceded_overperformance"] = df_model["home_goals_conceded_avg"] - df_model["home_long_goals_conceded_avg"]
     df_model["away_goals_conceded_overperformance"] = df_model["away_goals_conceded_avg"] - df_model["away_long_goals_conceded_avg"]
 
+    progress("league points and goal difference...")
     # adding the league points and goal difference in here
     results = []
 
@@ -232,6 +261,7 @@ def build_features(df):
         "Avg<2.5": "Avg_under_2_5"
     })
 
+    progress("head-to-head...")
     # ── Head-to-head features ─────────────────────────────────────────────
     # For each match: how many goals the home team scored / conceded in the
     # last 2 meetings of these two teams (home or away), before this match.
@@ -241,6 +271,12 @@ def build_features(df):
     df_model["h2h_mean_scored"], df_model["h2h_mean_conceded"], df_model["h2h_has_history"] = \
         head_to_head_features(df_model)
 
+    # Safety check: joins should never add rows. If they did, two rows share
+    # the same date and team, which multiplies rows (and slows everything).
+    if len(df_model) != len(df):
+        print(f"WARNING: build_features started with {len(df)} rows and ended with "
+              f"{len(df_model)}. Look for a team with two games on the same date.")
+    progress("done")
     return df_model
 
 
@@ -253,13 +289,17 @@ def head_to_head_features(df):
       none                -> 0, 0, has_history = 0
     Goals are always from the point of view of THIS match's home team.
     """
-    h = df[["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"]].copy()
+    # reset_index: number the rows 0, 1, 2... so we can put them back in order at the end
+    h = df[["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"]].reset_index(drop=True)
+    h["HomeTeam"] = h["HomeTeam"].astype(str)
+    h["AwayTeam"] = h["AwayTeam"].astype(str)
 
     # 1. A label for the pairing that ignores who is at home:
     #    Norwich v Ipswich and Ipswich v Norwich both get "Ipswich|Norwich"
     #    (the two names in alphabetical order).
-    team_a = np.minimum(h["HomeTeam"], h["AwayTeam"])     # alphabetically first team
-    team_b = np.maximum(h["HomeTeam"], h["AwayTeam"])     # the other team
+    home_first = h["HomeTeam"] < h["AwayTeam"]                # True if the home name comes first A-Z
+    team_a = h["HomeTeam"].where(home_first, h["AwayTeam"])   # alphabetically first team
+    team_b = h["AwayTeam"].where(home_first, h["HomeTeam"])   # the other team
     h["pair"] = team_a + "|" + team_b
 
     # 2. Goals for team_a and team_b in each match, whoever was at home.
@@ -293,7 +333,7 @@ def head_to_head_features(df):
 
     # 7. Put the rows back in the table's original order before returning.
     result = pd.DataFrame({"scored": scored, "conceded": conceded, "has": has_history}, index=h.index)
-    result = result.loc[df.index]
+    result = result.sort_index()           # back to row order 0, 1, 2...
     return result["scored"].values, result["conceded"].values, result["has"].values
 
 
@@ -323,7 +363,7 @@ def load_upcoming_fixtures(teams=("Norwich", "Ipswich"), days_ahead=5,
     # encoding="utf-8-sig" removes an invisible character the site sometimes
     # puts at the very start of the file (otherwise "Div" can be read as "﻿Div")
     try:
-        fixtures = pd.read_csv(FIXTURES_URL, encoding="utf-8-sig")
+        fixtures = download_csv(FIXTURES_URL, encoding="utf-8-sig")
     except Exception as e:
         print(f"Couldn't download fixtures.csv ({e}). Carrying on without it.")
         return pd.DataFrame(columns=["Div", "Date", "Time", "HomeTeam", "AwayTeam"])
@@ -369,11 +409,15 @@ def add_fixtures_to_results(df, fixtures, season):
 
     # If a game has already been played and is in the results (e.g. it was
     # today), don't add it again as an upcoming fixture.
-    already_played = new_rows.merge(df[["Date", "HomeTeam", "AwayTeam"]], how="inner")
+    # (name_map first, so both lists use the same team names before comparing)
+    played_games = df[["Date", "HomeTeam", "AwayTeam"]].replace({"HomeTeam": name_map, "AwayTeam": name_map})
+    new_rows = new_rows.replace({"HomeTeam": name_map, "AwayTeam": name_map})
+    new_rows = new_rows.drop_duplicates(subset=["Date", "HomeTeam", "AwayTeam"])
+    check = new_rows.merge(played_games.drop_duplicates(), how="left", indicator=True)
+    already_played = check[check["_merge"] == "both"]
     if not already_played.empty:
         print("Already played, skipping:", list(zip(already_played["HomeTeam"], already_played["AwayTeam"])))
-        new_rows = new_rows.merge(df[["Date", "HomeTeam", "AwayTeam"]], how="left", indicator=True)
-        new_rows = new_rows[new_rows["_merge"] == "left_only"].drop(columns="_merge")
+    new_rows = check[check["_merge"] == "left_only"].drop(columns="_merge")
     new_rows["season"] = season
     new_rows["is_fixture"] = True          # marks rows that haven't been played
 
@@ -500,6 +544,7 @@ def load_fixtures_from_api(our_names, teams=("Norwich", "Ipswich"), days_ahead=5
 
     rows = []
     for code, div in API_COMPETITIONS.items():
+        print(f"  asking football-data.org for {code} fixtures...", flush=True)
         try:
             response = requests.get(
                 API_MATCHES_URL.format(code=code),
