@@ -37,20 +37,35 @@ keep_cols = [
 
 
 # ── Data loading ──────────────────────────────────────────────────────────
-def load_season(season_str, season_year):
-    urls = {
-        "E0": f"https://www.football-data.co.uk/mmz4281/{season_str}/E0.csv",
-        "E1": f"https://www.football-data.co.uk/mmz4281/{season_str}/E1.csv",
-        "E2": f"https://www.football-data.co.uk/mmz4281/{season_str}/E2.csv",
-    }
+# Finished seasons never change, so we save a copy of each downloaded file in
+# this folder and read it from disk next time instead of downloading again.
+# (The folder is in .gitignore. Delete it to force fresh downloads.)
+CACHE_DIR = "data_cache"
 
+
+def load_season(season_str, season_year, use_cache=False):
+    """
+    Load one season of E0/E1/E2 results.
+    use_cache=True: read from data_cache/ if we've downloaded it before
+    (only for finished seasons; the current season is always downloaded).
+    """
     dfs = []
-    for div, url in urls.items():
+    for div in ["E0", "E1", "E2"]:
+        url = f"https://www.football-data.co.uk/mmz4281/{season_str}/{div}.csv"
+        cache_file = os.path.join(CACHE_DIR, f"{season_str}_{div}.csv")
         try:
-            df = pd.read_csv(url).copy()
+            if use_cache and os.path.exists(cache_file):
+                df = pd.read_csv(cache_file)
+                where = "from cache"
+            else:
+                df = pd.read_csv(url).copy()
+                where = "downloaded"
+                if use_cache:                               # save it for next time
+                    os.makedirs(CACHE_DIR, exist_ok=True)
+                    df.to_csv(cache_file, index=False)
             df["season"] = season_year
             dfs.append(df)
-            print(f"Loaded {div} {season_year}: {len(df)} rows")
+            print(f"Loaded {div} {season_year}: {len(df)} rows ({where})")
 
         except Exception as e:
             print(f"Skipping {div} {season_year}: {e}")
@@ -59,7 +74,12 @@ def load_season(season_str, season_year):
 
 
 def load_data(seasons):
-    all_data = pd.concat([load_season(s, y) for s, y in seasons], ignore_index=True)
+    # Every season except the last one in the list is finished, so it can be cached.
+    last = len(seasons) - 1
+    all_data = pd.concat(
+        [load_season(s, y, use_cache=(i < last)) for i, (s, y) in enumerate(seasons)],
+        ignore_index=True,
+    )
 
     # Keep only the columns we want
     df = all_data[keep_cols].copy()
@@ -212,49 +232,69 @@ def build_features(df):
         "Avg<2.5": "Avg_under_2_5"
     })
 
-    # -- add the h2h features
-    mean_scored = []
-    mean_conceded = []
-    has_h2h_history = []
-
-    for index, row in df_model.iterrows():
-        home_team = row["HomeTeam"]
-        away_team = row["AwayTeam"]
-
-        trying = df_model[(df_model["HomeTeam"] == home_team) & (df_model["AwayTeam"] == away_team) & (df_model["Date"] < row["Date"])  | (df_model["AwayTeam"] == home_team) & (df_model["HomeTeam"] == away_team) & (df_model["Date"] < row["Date"]) ].sort_values("Date").iloc[-2:]
-
-        if len(trying) >= 2:
-            h2h_scored = np.where(trying["HomeTeam"] == home_team, trying["FTHG"], trying["FTAG"])
-            h2h_conceded = np.where(trying["HomeTeam"] == home_team, trying["FTAG"], trying["FTHG"])
-
-            mean_scored.append(h2h_scored.mean())
-            mean_conceded.append(h2h_conceded.mean())
-            has_h2h_history.append(1)
-
-        elif len(trying) == 1:
-            single_row = trying.iloc[0]
-
-            if single_row["HomeTeam"] == home_team:
-                h2h_scored = single_row["FTHG"]
-                h2h_conceded = single_row["FTAG"]
-            else:
-                h2h_scored = single_row["FTAG"]
-                h2h_conceded = single_row["FTHG"]
-
-            mean_scored.append(h2h_scored)
-            mean_conceded.append(h2h_conceded)
-            has_h2h_history.append(0)
-
-        else:
-            mean_scored.append(0)  # Use home team's average scored if no history
-            mean_conceded.append(0) # Use home team's average conceded if no history
-            has_h2h_history.append(0)
-
-    df_model["h2h_mean_scored"] = mean_scored
-    df_model["h2h_mean_conceded"] = mean_conceded
-    df_model["h2h_has_history"] = has_h2h_history
+    # ── Head-to-head features ─────────────────────────────────────────────
+    # For each match: how many goals the home team scored / conceded in the
+    # last 2 meetings of these two teams (home or away), before this match.
+    # Rather than searching the whole table once per match (slow), we put
+    # every pairing's matches next to each other in date order and look one
+    # and two rows back with .shift(), which pandas does in one go.
+    df_model["h2h_mean_scored"], df_model["h2h_mean_conceded"], df_model["h2h_has_history"] = \
+        head_to_head_features(df_model)
 
     return df_model
+
+
+def head_to_head_features(df):
+    """
+    Returns three columns (scored, conceded, has_history), same results as
+    the old row-by-row loop:
+      2+ earlier meetings -> mean of the last 2, has_history = 1
+      1 earlier meeting   -> that meeting's goals, has_history = 0
+      none                -> 0, 0, has_history = 0
+    Goals are always from the point of view of THIS match's home team.
+    """
+    h = df[["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"]].copy()
+
+    # 1. A label for the pairing that ignores who is at home:
+    #    Norwich v Ipswich and Ipswich v Norwich both get "Ipswich|Norwich"
+    #    (the two names in alphabetical order).
+    team_a = np.minimum(h["HomeTeam"], h["AwayTeam"])     # alphabetically first team
+    team_b = np.maximum(h["HomeTeam"], h["AwayTeam"])     # the other team
+    h["pair"] = team_a + "|" + team_b
+
+    # 2. Goals for team_a and team_b in each match, whoever was at home.
+    a_is_home = h["HomeTeam"] == team_a
+    h["a_goals"] = np.where(a_is_home, h["FTHG"], h["FTAG"])
+    h["b_goals"] = np.where(a_is_home, h["FTAG"], h["FTHG"])
+
+    # 3. Sort so each pairing's matches sit together, oldest first.
+    h = h.sort_values(["pair", "Date"], kind="stable")
+    by_pair = h.groupby("pair")
+
+    # 4. Look back within each pairing: shift(1) = previous meeting,
+    #    shift(2) = the one before. The first meeting gets NaN (nothing before).
+    a_prev1, a_prev2 = by_pair["a_goals"].shift(1), by_pair["a_goals"].shift(2)
+    b_prev1, b_prev2 = by_pair["b_goals"].shift(1), by_pair["b_goals"].shift(2)
+    n_before = by_pair.cumcount()          # how many earlier meetings: 0, 1, 2, 3...
+
+    # 5. Turn "team_a / team_b" back into "this match's home team / away team".
+    home_is_a = h["HomeTeam"] == team_a.loc[h.index]
+    scored_1   = np.where(home_is_a, a_prev1, b_prev1)
+    scored_2   = np.where(home_is_a, a_prev2, b_prev2)
+    conceded_1 = np.where(home_is_a, b_prev1, a_prev1)
+    conceded_2 = np.where(home_is_a, b_prev2, a_prev2)
+
+    # 6. Apply the rules from the docstring.
+    two_or_more = n_before >= 2
+    one = n_before == 1
+    scored   = np.select([two_or_more, one], [(scored_1 + scored_2) / 2, scored_1], default=0)
+    conceded = np.select([two_or_more, one], [(conceded_1 + conceded_2) / 2, conceded_1], default=0)
+    has_history = two_or_more.astype(int)
+
+    # 7. Put the rows back in the table's original order before returning.
+    result = pd.DataFrame({"scored": scored, "conceded": conceded, "has": has_history}, index=h.index)
+    result = result.loc[df.index]
+    return result["scored"].values, result["conceded"].values, result["has"].values
 
 
 # ── Upcoming fixtures (for live predictions) ──────────────────────────────

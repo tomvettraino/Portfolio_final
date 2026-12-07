@@ -11,3 +11,6 @@ __pycache__/
 
 # Your football-data.org API key: secret, never commit it
 football_data_api_key.txt
+
+# Downloaded copies of finished seasons (see load_season in features.py)
+data_cache/
