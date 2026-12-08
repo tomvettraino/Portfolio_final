@@ -6,3 +6,5 @@ xgboost
 scipy
 selenium
 webdriver-manager
+requests
+joblib
