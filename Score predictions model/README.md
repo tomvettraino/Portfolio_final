@@ -72,6 +72,14 @@ A simple baseline is included for comparison. It selects a constant scoreline us
 
 The intention is to assess whether the model adds value beyond a simple benchmark, rather than relying on training performance alone. Results should be interpreted using the printed fold-level and overall backtest outputs from the notebook; no performance claim is made here.
 
+## Prediction log
+
+`live_predictions.ipynb` saves every pre-match prediction to `prediction_log.csv`, one row per game: kick-off, both teams, the model's expected goals, home/draw/away probabilities, the most likely score, the **pick** (the score with the most expected points under the 3/1/0 scoring system) and, optionally, bookmaker odds.
+
+- A game's row is replaced if the notebook is re-run before kick-off, and is locked from kick-off onwards, so the log is an honest record of what was predicted in advance.
+- After the game, `update_results` fills in the actual score, the points scored and the closing market odds (`AvgH/AvgD/AvgA` from Football-Data.co.uk).
+- `log_summary` reports points per game, exact-score and correct-result rates, and the average probability the model gave to the outcome that happened.
+
 ## Exploratory work and approaches to revisit
 
 The notebook retains commented-out experiments and notes, including:
