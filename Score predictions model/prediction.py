@@ -417,8 +417,14 @@ def log_prediction(game, result, season, trained_at, odds=None, log_path=LOG_PAT
     #      locked: print a message and `return` without changing anything.
     # Hints: `log = log[~same_game]` keeps every row EXCEPT this game
     #        (~ means "not"). Compare times with `now >= kickoff`.
-    raise NotImplementedError("TODO: write the replace/lock rule in log_prediction (prediction.py)")
 
+
+    if same_game.any():
+        if now >= kickoff:
+            print(f"  {new_row['home']} v {new_row['away']} (kickoff {kickoff:%H:%M}): locked.")
+            return
+        log = log[~same_game]
+        
     new = pd.DataFrame([new_row])
     log = new if log.empty else pd.concat([log, new], ignore_index=True)
     log = log.reindex(columns=LOG_COLUMNS).sort_values("kickoff")
