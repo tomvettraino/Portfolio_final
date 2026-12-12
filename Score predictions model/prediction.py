@@ -19,7 +19,10 @@ import numpy as np
 import pandas as pd
 from scipy.stats import poisson
 
+from features import name_map
+
 MODEL_PATH = "models/score_model.joblib"
+LOG_PATH = "prediction_log.csv"
 
 
 # ── Saving / loading the trained model ────────────────────────────────────
@@ -43,6 +46,11 @@ def load_model(path=MODEL_PATH):
     saved = joblib.load(path)
     print(f"Loaded model trained at {saved['trained_at']}")
     return saved["model_home"], saved["model_away"], saved["feature_cols"]
+
+
+def model_trained_at(path=MODEL_PATH):
+    """When the saved model was trained, so each logged prediction says which model made it."""
+    return joblib.load(path)["trained_at"]
 
 
 # ── Prediction + evaluation functions (from the notebook) ─────────────────
@@ -290,4 +298,252 @@ def predict_match(home_team, away_team, df_model, model_home, model_away, featur
     print(f"  Draw:     {draw*100:.1f}%")
     print(f"  Away win: {away_win*100:.1f}%")
 
-    return scorelines[0][:2]  # return most likely scoreline
+    # ── The pick for the competition ──────────────────────────────────────
+    # Not always the most likely score: best_scoreline_from_grid picks the score
+    # with the most EXPECTED POINTS (3 exact / 1 right result), like the backtest.
+    pick_home, pick_away = best_scoreline_from_grid(grid)
+    print(f"\nPick (most expected points): {pick_home}-{pick_away}")
+
+    # Return everything, so the notebook can save it in the prediction log.
+    # Scores are kept as two numbers, not "1-0" text: Excel turns "1-0" into a date.
+    top_home, top_away, top_prob = scorelines[0]
+    return {
+        "home_xg": round(float(home_xg), 3),
+        "away_xg": round(float(away_xg), 3),
+        "p_home": round(float(home_win), 4),
+        "p_draw": round(float(draw), 4),
+        "p_away": round(float(away_win), 4),
+        "top_home": int(top_home),
+        "top_away": int(top_away),
+        "top_prob": round(float(top_prob), 4),
+        "pick_home": int(pick_home),
+        "pick_away": int(pick_away),
+        "pick_prob": round(float(grid[pick_home, pick_away]), 4),
+    }
+
+
+# ── Prediction log ────────────────────────────────────────────────────────
+# One CSV, one row per game. Written BEFORE kickoff (log_prediction), and the
+# real score is filled in AFTER the game (update_results). This is the honest
+# scorecard: a row is never changed after kickoff, apart from adding the result.
+#
+# Every column, in order. Empty ones get filled later (results after the game,
+# news columns in later stages of the project).
+LOG_COLUMNS = [
+    # when / what
+    "logged_at", "kickoff", "season", "div", "home", "away",
+    # the model's prediction
+    "model_trained_at", "home_xg", "away_xg", "p_home", "p_draw", "p_away",
+    "top_home", "top_away", "top_prob", "pick_home", "pick_away", "pick_prob",
+    # bookmaker odds before the game (optional, typed in by hand)
+    "odds_home", "odds_draw", "odds_away", "odds_source",
+    # filled in after the game by update_results
+    "actual_home", "actual_away", "points", "result_correct",
+    "closing_odds_home", "closing_odds_draw", "closing_odds_away",
+    # news context (later stages: news, classifier, LLM summary)
+    "news_items_kept", "news_items_relevant", "news_home_summary", "news_away_summary",
+    "llm_model", "classifier_version",
+]
+
+
+def read_log(log_path=LOG_PATH):
+    """The prediction log as a table (an empty one if it doesn't exist yet)."""
+    if os.path.exists(log_path):
+        log = pd.read_csv(log_path)
+    else:
+        log = pd.DataFrame(columns=LOG_COLUMNS)
+    log = log.reindex(columns=LOG_COLUMNS)        # same columns, same order, every time
+    # Times as real dates (also when the log is empty), so .dt and < work on them
+    for col in ["kickoff", "logged_at"]:
+        log[col] = pd.to_datetime(log[col])
+    return log
+
+
+def kickoff_time(game):
+    """
+    Kick-off as one date+time (UK time) from a fixtures row.
+    API fixtures have a Time like "15:00". Hand-added ones may not: then we
+    assume 12:00, so the row locks no later than the earliest normal kick-off.
+    """
+    time = game.get("Time")
+    if not isinstance(time, str) or not time:
+        print(f"  (no kick-off time for {game['HomeTeam']} v {game['AwayTeam']}, assuming 12:00)")
+        time = "12:00"
+    return pd.Timestamp(f"{game['Date']:%Y-%m-%d} {time}")
+
+
+def log_prediction(game, result, season, trained_at, odds=None, log_path=LOG_PATH):
+    """
+    Save one prediction in the log.
+
+    game:       one row of the fixtures table (Date, Time, HomeTeam, AwayTeam, Div)
+    result:     the dict predict_match returns
+    season:     e.g. "2026/27"
+    trained_at: model_trained_at(), so we know which model made the prediction
+    odds:       optional (home, draw, away, source), e.g. (2.10, 3.40, 3.50, "Bet365")
+    """
+    now = pd.Timestamp.now(tz="Europe/London").tz_localize(None)   # UK time, like kickoff
+    kickoff = kickoff_time(game)
+
+    new_row = {
+        "logged_at": now.floor("s"),
+        "kickoff": kickoff,
+        "season": season,
+        "div": game["Div"],
+        "home": game["HomeTeam"],
+        "away": game["AwayTeam"],
+        "model_trained_at": trained_at,
+        **result,                                 # home_xg, p_home, pick_home, ...
+    }
+    if odds is not None:
+        new_row["odds_home"], new_row["odds_draw"], new_row["odds_away"], new_row["odds_source"] = odds
+
+    log = read_log(log_path)
+
+    # Is this game already in the log? (same teams, same kick-off DAY:
+    # the time can move, e.g. when a game is picked for TV)
+    same_game = (
+        (log["home"] == new_row["home"]) &
+        (log["away"] == new_row["away"]) &
+        (log["kickoff"].dt.normalize() == kickoff.normalize())
+    )
+
+    # ── TODO (you): the "replace before kickoff, lock after" rule ─────────
+    # Three cases:
+    #   1. same_game.any() is False  -> new game: just add the row (below).
+    #   2. it's already logged and `now` is BEFORE kickoff -> remove the old
+    #      row, so the newest prediction replaces it (no duplicates).
+    #   3. it's already logged and `now` is AT/AFTER kickoff -> the row is
+    #      locked: print a message and `return` without changing anything.
+    # Hints: `log = log[~same_game]` keeps every row EXCEPT this game
+    #        (~ means "not"). Compare times with `now >= kickoff`.
+
+
+    if same_game.any():
+        if now >= kickoff:
+            print(f"  {new_row['home']} v {new_row['away']} (kickoff {kickoff:%H:%M}): locked.")
+            return
+        log = log[~same_game]
+
+    new = pd.DataFrame([new_row])
+    log = new if log.empty else pd.concat([log, new], ignore_index=True)
+    log = log.reindex(columns=LOG_COLUMNS).sort_values("kickoff")
+    log.to_csv(log_path, index=False)
+    print(f"Logged {new_row['home']} v {new_row['away']} "
+          f"(pick {new_row['pick_home']}-{new_row['pick_away']}) in {log_path}")
+
+
+def update_results(df_results, log_path=LOG_PATH):
+    """
+    Fill in the real score for logged games that have been played.
+
+    df_results: the results table from load_data() (step 1 of the live notebook).
+    Adds actual_home/actual_away, points (3 exact / 1 right result / 0, using
+    calculate_points), result_correct and the closing odds (AvgH/AvgD/AvgA).
+    """
+    log = read_log(log_path)
+    if log.empty:
+        print("The prediction log is empty: nothing to update.")
+        return log
+
+    # Only games with a score (df from the live notebook also holds the upcoming
+    # games, with no score), and the same team names as the log ("QPR" -> ...)
+    results = df_results.dropna(subset=["FTHG", "FTAG"])
+    results = results.replace({"HomeTeam": name_map, "AwayTeam": name_map})
+    now = pd.Timestamp.now(tz="Europe/London").tz_localize(None)
+    log["result_correct"] = log["result_correct"].astype(object)   # so it can hold True/False
+
+    filled = 0
+    for i, row in log[log["actual_home"].isna()].iterrows():
+        played = results[
+            (results["HomeTeam"] == row["home"]) &
+            (results["AwayTeam"] == row["away"]) &
+            (results["Date"].dt.normalize() == row["kickoff"].normalize())
+        ]
+        if played.empty:
+            # Normal for a game that hasn't happened yet, or whose result isn't
+            # on football-data.co.uk yet (it can take a day or two).
+            if now - row["kickoff"] > pd.Timedelta(days=4):
+                print(f"  No result yet for {row['home']} v {row['away']} on "
+                      f"{row['kickoff']:%d %b}: postponed or moved to another date?")
+            continue
+
+        game = played.iloc[0]
+        actual_home, actual_away = int(game["FTHG"]), int(game["FTAG"])
+        points = calculate_points(row["pick_home"], row["pick_away"], actual_home, actual_away)
+
+        log.loc[i, "actual_home"] = actual_home
+        log.loc[i, "actual_away"] = actual_away
+        log.loc[i, "points"] = points
+        log.loc[i, "result_correct"] = points >= 1
+        log.loc[i, "closing_odds_home"] = game["AvgH"]
+        log.loc[i, "closing_odds_draw"] = game["AvgD"]
+        log.loc[i, "closing_odds_away"] = game["AvgA"]
+        filled += 1
+        print(f"  {row['home']} {actual_home}-{actual_away} {row['away']}: "
+              f"picked {row['pick_home']:.0f}-{row['pick_away']:.0f}, {points} point(s)")
+
+    log.to_csv(log_path, index=False)
+    print(f"Filled in {filled} result(s).")
+    return log
+
+
+def log_summary(log_path=LOG_PATH):
+    """
+    How the logged predictions have done so far.
+
+    ── TODO (you) ──────────────────────────────────────────────────────────
+    Use only games that have a result: log[log["points"].notna()]
+    Print:
+      - games scored, total points, points per game
+      - exact scores (points == 3) and right results (points >= 1), as counts and %
+      - the model's average probability for the outcome that actually happened.
+        For each game: p_home if actual_home > actual_away, p_draw if equal,
+        else p_away. (np.where or np.select are handy for this.) Higher is better;
+        always guessing 1/3 each would score 0.333.
+    Return the summary as a dict, so it can go in the README later.
+    """
+    log = read_log(log_path)
+    played = log[log["points"].notna()]
+    total_points = played["points"].sum()
+    total_games = len(played)
+
+    # Guard clause: nothing to summarise, so stop here
+    if total_games == 0:
+        print("No games with results yet.")
+        return {}
+
+    points_per_game = total_points / total_games   # safe: total_games is at least 1 here
+
+    print(
+        f"Games scored: {total_games}, total points: {total_points:.0f}, "
+        f"points per game: {points_per_game:.2f}"
+        )
+
+    # A mask is True/False per game; .sum() counts the Trues
+    exact = (played["points"] == 3).sum()
+    right_result = (played["points"] >= 1).sum()   # exact scores got the result right too
+    print(f"Exact scores:   {exact}  ({exact / total_games * 100:.0f}%)")
+    print(f"Right result:   {right_result}  ({right_result / total_games * 100:.0f}%)")
+
+    # The probability the model gave to what actually happened, per game.
+    # np.select goes row by row and takes the value for the FIRST condition
+    # that is True; if none are, it takes the default.
+    prob_of_actual = np.select(
+        [played["actual_home"] > played["actual_away"],     # home win  -> p_home
+         played["actual_home"] == played["actual_away"]],   # draw      -> p_draw
+        [played["p_home"], played["p_draw"]],
+        default=played["p_away"],                           # otherwise -> p_away
+    )
+    avg_prob = prob_of_actual.mean()
+    print(f"Avg probability of the actual outcome: {avg_prob:.3f}  (random guessing = 0.333)")
+
+    # Also return the numbers, so they can go in the README later
+    return {
+        "games": total_games,
+        "points": int(total_points),
+        "points_per_game": round(float(points_per_game), 2),
+        "exact_scores": int(exact),
+        "right_results": int(right_result),
+        "avg_prob_actual": round(float(avg_prob), 3),
+    }
