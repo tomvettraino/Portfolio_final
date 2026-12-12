@@ -424,7 +424,7 @@ def log_prediction(game, result, season, trained_at, odds=None, log_path=LOG_PAT
             print(f"  {new_row['home']} v {new_row['away']} (kickoff {kickoff:%H:%M}): locked.")
             return
         log = log[~same_game]
-        
+
     new = pd.DataFrame([new_row])
     log = new if log.empty else pd.concat([log, new], ignore_index=True)
     log = log.reindex(columns=LOG_COLUMNS).sort_values("kickoff")
@@ -504,4 +504,46 @@ def log_summary(log_path=LOG_PATH):
     Return the summary as a dict, so it can go in the README later.
     """
     log = read_log(log_path)
-    raise NotImplementedError("TODO: write log_summary (prediction.py)")
+    played = log[log["points"].notna()]
+    total_points = played["points"].sum()
+    total_games = len(played)
+
+    # Guard clause: nothing to summarise, so stop here
+    if total_games == 0:
+        print("No games with results yet.")
+        return {}
+
+    points_per_game = total_points / total_games   # safe: total_games is at least 1 here
+
+    print(
+        f"Games scored: {total_games}, total points: {total_points:.0f}, "
+        f"points per game: {points_per_game:.2f}"
+        )
+
+    # A mask is True/False per game; .sum() counts the Trues
+    exact = (played["points"] == 3).sum()
+    right_result = (played["points"] >= 1).sum()   # exact scores got the result right too
+    print(f"Exact scores:   {exact}  ({exact / total_games * 100:.0f}%)")
+    print(f"Right result:   {right_result}  ({right_result / total_games * 100:.0f}%)")
+
+    # The probability the model gave to what actually happened, per game.
+    # np.select goes row by row and takes the value for the FIRST condition
+    # that is True; if none are, it takes the default.
+    prob_of_actual = np.select(
+        [played["actual_home"] > played["actual_away"],     # home win  -> p_home
+         played["actual_home"] == played["actual_away"]],   # draw      -> p_draw
+        [played["p_home"], played["p_draw"]],
+        default=played["p_away"],                           # otherwise -> p_away
+    )
+    avg_prob = prob_of_actual.mean()
+    print(f"Avg probability of the actual outcome: {avg_prob:.3f}  (random guessing = 0.333)")
+
+    # Also return the numbers, so they can go in the README later
+    return {
+        "games": total_games,
+        "points": int(total_points),
+        "points_per_game": round(float(points_per_game), 2),
+        "exact_scores": int(exact),
+        "right_results": int(right_result),
+        "avg_prob_actual": round(float(avg_prob), 3),
+    }
